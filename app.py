@@ -12,18 +12,22 @@ Image.MAX_IMAGE_PIXELS=24_000_000
 ROOT=Path(__file__).parent
 RETENTION_SECONDS=int(os.getenv('PDF_RETENTION_SECONDS','86400'))
 if not 60<=RETENTION_SECONDS<=604800: raise RuntimeError('PDF_RETENTION_SECONDS must be between 60 and 604800.')
+LINK_TTL_SECONDS=48*3600
+EXPIRED_CASE_RETENTION_SECONDS=7*86400
 LOCK=threading.RLock()
 DB=sqlite3.connect(':memory:',check_same_thread=False)
 DB.row_factory=sqlite3.Row
 DB.execute('PRAGMA temp_store=MEMORY')
 DB.execute('PRAGMA secure_delete=ON')
-DB.execute('CREATE TABLE invites (token TEXT PRIMARY KEY, label TEXT NOT NULL, created INTEGER, expires INTEGER, submitted INTEGER, payload BLOB, case_data BLOB)')
+DB.execute('CREATE TABLE invites (token TEXT PRIMARY KEY, link_hash TEXT NOT NULL UNIQUE, link_token TEXT, label TEXT NOT NULL, created INTEGER, expires INTEGER, submitted INTEGER, payload BLOB, case_data BLOB)')
 DB.commit()
 
 @contextmanager
 def db():
  with LOCK, DB:
-  DB.execute('DELETE FROM invites WHERE (submitted IS NULL AND expires<?) OR (submitted IS NOT NULL AND submitted+?<=?)',(int(time.time()),RETENTION_SECONDS,int(time.time())))
+  t=int(time.time())
+  DB.execute('UPDATE invites SET link_token=NULL WHERE submitted IS NULL AND expires<=? AND link_token IS NOT NULL',(t,))
+  DB.execute('DELETE FROM invites WHERE (submitted IS NULL AND expires+?<=?) OR (submitted IS NOT NULL AND submitted+?<=?)',(EXPIRED_CASE_RETENTION_SECONDS,t,RETENTION_SECONDS,t))
   yield DB
 
 async def cleanup_loop():
@@ -50,8 +54,8 @@ def write_guard(req):
  if req.headers.get('x-koc-request')!='1':raise HTTPException(403,'Invalid request')
 
 def get_invite(token):
- with db() as c: r=c.execute('SELECT * FROM invites WHERE token=?',(digest(token),)).fetchone()
- if not r:raise HTTPException(404,'連結不存在')
+ with db() as c: r=c.execute('SELECT * FROM invites WHERE link_hash=?',(digest(token),)).fetchone()
+ if not r:raise HTTPException(410,'連結已失效，請聯絡管理員取得新連結')
  return r
 
 def now():return int(time.time())
@@ -74,22 +78,26 @@ def admin(req:Request):
  return HTMLResponse((ROOT/'admin.html').read_text())
 @app.get('/fill/{token}')
 def form(token:str):
- r=get_invite(token)
+ try:r=get_invite(token)
+ except HTTPException as e:
+  if e.status_code!=410:raise
+  return HTMLResponse('<meta charset=utf-8><h2>連結已失效</h2><p>請聯絡管理員取得新的填寫連結。</p>',status_code=410)
  if r['submitted']:return HTMLResponse('<meta charset=utf-8><h2>資料已送出，謝謝！</h2>')
- if r['expires']<now():raise HTTPException(410,'連結已過期，請聯絡管理員')
+ if r['expires']<=now():return HTMLResponse('<meta charset=utf-8><h2>連結已失效</h2><p>請聯絡管理員取得新的填寫連結。</p>',status_code=410)
  return HTMLResponse((ROOT/'form.html').read_text())
 
 @app.get('/api/case/{token}')
 def case_info(token:str):
  r=get_invite(token)
- if r['submitted'] or r['expires']<now():raise HTTPException(410,'連結已使用或過期')
+ if r['submitted'] or r['expires']<=now():raise HTTPException(410,'連結已使用或失效')
  if not r['case_data']:raise HTTPException(409,'請管理員重新建立2027年合作案件')
  return {'case':json.loads(r['case_data']),'notices':notices(),'retention_seconds':RETENTION_SECONDS}
 @app.get('/api/admin/list')
 def listing(req:Request):
  auth(req)
  with db() as c: rows=c.execute('SELECT * FROM invites ORDER BY created DESC, rowid DESC').fetchall()
- return [{'id':r['token'],'label':r['label'],'created':r['created'],'expires':r['expires'],'submitted':r['submitted'],'delete_at':r['submitted']+RETENTION_SECONDS if r['submitted'] else r['expires'],'case':json.loads(r['case_data']) if r['case_data'] else None,'data':public_data(json.loads(r['payload'])) if r['payload'] else None} for r in rows]
+ t=now()
+ return [{'id':r['token'],'label':r['label'],'created':r['created'],'expires':r['expires'],'submitted':r['submitted'],'status':'submitted' if r['submitted'] else 'expired' if r['expires']<=t else 'pending','path':'/fill/'+r['link_token'] if not r['submitted'] and r['expires']>t and r['link_token'] else None,'delete_at':r['submitted']+RETENTION_SECONDS if r['submitted'] else r['expires']+EXPIRED_CASE_RETENTION_SECONDS,'case':json.loads(r['case_data']) if r['case_data'] else None,'data':public_data(json.loads(r['payload'])) if r['payload'] else None} for r in rows]
 @app.post('/api/admin/create')
 async def create(req:Request):
  auth(req);write_guard(req); p=await req.json();label=str(p.get('label','')).strip()[:100]
@@ -98,9 +106,21 @@ async def create(req:Request):
  for typ in ('person','company'):
   case[typ]=labor_values({'reason':case['reason'],'gross':case['gross'],'tax':p.get(typ+'_tax'),'nhi':p.get(typ+'_nhi')})
  case['gross']=case['person']['gross']
- token=secrets.token_urlsafe(32)
- with db() as c:c.execute('INSERT INTO invites(token,label,created,expires,case_data) VALUES(?,?,?,?,?)',(digest(token),label,now(),now()+7*86400,json.dumps(case,ensure_ascii=False)))
- return {'path':'/fill/'+token}
+ token=secrets.token_urlsafe(32);case_id=secrets.token_hex(32);t=now()
+ with db() as c:c.execute('INSERT INTO invites(token,link_hash,link_token,label,created,expires,case_data) VALUES(?,?,?,?,?,?,?)',(case_id,digest(token),token,label,t,t+LINK_TTL_SECONDS,json.dumps(case,ensure_ascii=False)))
+ return {'id':case_id,'path':'/fill/'+token,'expires':t+LINK_TTL_SECONDS}
+
+@app.post('/api/admin/{id}/renew')
+def renew(id:str,req:Request):
+ auth(req);write_guard(req)
+ token=secrets.token_urlsafe(32);expires=now()+LINK_TTL_SECONDS
+ with db() as c:
+  row=c.execute('SELECT submitted,case_data FROM invites WHERE token=?',(id,)).fetchone()
+  if not row:raise HTTPException(404,'案件已清除，請重新建立')
+  if row['submitted']:raise HTTPException(409,'已填寫案件不可重新開放')
+  if not row['case_data']:raise HTTPException(409,'案件資料不完整，請重新建立')
+  c.execute('UPDATE invites SET link_hash=?,link_token=?,expires=? WHERE token=? AND submitted IS NULL',(digest(token),token,expires,id))
+ return {'id':id,'path':'/fill/'+token,'expires':expires}
 @app.delete('/api/admin/{id}')
 def revoke(id:str,req:Request):
  auth(req);write_guard(req)
@@ -119,10 +139,11 @@ def validate(p):
  if typ=='person':
   d['contact']=d['name']
   for k in COMPANY:d[k]=''
- required=['name','id','phone','registered','mailing','contact','email','bank','branch','bank_code','account','account_name','payment']
+ required=['name','id','phone','registered','mailing','postal','contact','email','bank','branch','bank_code','account','account_name','payment']
  if typ=='person':required+=['english']
  else:required+=['representative','established','capital','title','terms','performer_name','performer_id','performer_phone','performer_email','performer_address']
  if any(not d[k] for k in required):raise HTTPException(400,'請填寫必填欄位')
+ if not re.fullmatch(r'(?:[0-9]{3}|[0-9]{5}|[0-9]{6})',d['postal']):raise HTTPException(400,'郵遞區號請輸入3、5或6位數字')
  if not(d['mobile'] or d['landline']):raise HTTPException(400,'聯絡市話及行動電話至少填寫一項')
  if typ=='person' and not re.fullmatch(r'[A-Z][12]\d{8}',d['id'].upper()):raise HTTPException(400,'身分證格式錯誤')
  if typ=='company' and (not re.fullmatch(r'[A-Z][12]\d{8}',d['performer_id'].upper()) or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',d['performer_email'])):raise HTTPException(400,'表演人身分證或Email格式錯誤')
@@ -163,7 +184,7 @@ async def bounded_json(req,limit=70_000_000):
 @app.post('/api/fill/{token}')
 async def submit(token:str,req:Request):
  write_guard(req);r=get_invite(token)
- if r['submitted'] or r['expires']<now():raise HTTPException(410,'連結已使用或過期')
+ if r['submitted'] or r['expires']<=now():raise HTTPException(410,'連結已使用或失效')
  p=await bounded_json(req);d=validate(p)
  photos=p.get('photos',{})
  if not isinstance(photos,dict):raise HTTPException(400,'附件格式錯誤')
@@ -185,7 +206,7 @@ async def submit(token:str,req:Request):
   d['pdfs']['labor']=base64.b64encode(generate_labor(d,d['case'])).decode()
  except ValueError as e:raise HTTPException(422,str(e))
  with db() as c:
-  cur=c.execute('UPDATE invites SET payload=?,submitted=? WHERE token=? AND submitted IS NULL AND expires>=?',(json.dumps(d,ensure_ascii=False),now(),digest(token),now()))
+  cur=c.execute('UPDATE invites SET payload=?,submitted=?,link_token=NULL WHERE link_hash=? AND submitted IS NULL AND expires>?',(json.dumps(d,ensure_ascii=False),now(),digest(token),now()))
   if cur.rowcount!=1:raise HTTPException(409,'連結已使用或過期')
  return {'ok':True}
 
