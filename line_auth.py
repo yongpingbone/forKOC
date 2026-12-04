@@ -6,9 +6,8 @@ from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import RedirectResponse, HTMLResponse
 
 router=APIRouter()
-CHANNEL=os.getenv('LINE_CHANNEL_ID','').strip()
-SECRET=os.getenv('LINE_CHANNEL_SECRET','').strip()
-ORIGIN=os.getenv('PUBLIC_BASE_URL','').strip().rstrip('/')
+BROKER="https://liaoliao-open.yihanhsu123.workers.dev"
+ORIGIN=os.getenv('PUBLIC_BASE_URL','https://koc.beybey.app').strip().rstrip('/')
 ALLOWED={x.strip() for x in os.getenv('LINE_ADMIN_USER_IDS','').split(',') if x.strip()}
 COOKIE='__Host-forkoc_session'
 STATE_COOKIE='__Host-forkoc_state'
@@ -19,7 +18,7 @@ SESSION_TTL=8*3600
 
 def configured():
     u=urlsplit(ORIGIN)
-    return bool(CHANNEL.isdigit() and SECRET and ALLOWED and all(re.fullmatch(r'U[0-9a-fA-F]{32}',x) for x in ALLOWED) and u.scheme=='https' and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment)
+    return bool(ALLOWED and all(re.fullmatch(r'U[0-9a-fA-F]{32}',x) for x in ALLOWED) and u.scheme=='https' and u.hostname and not u.username and not u.password and not u.path and not u.query and not u.fragment)
 
 def cleanup():
     now=time.time()
@@ -56,39 +55,40 @@ def login_page():
 def begin(req:Request):
     if not configured():return login_page()
     cleanup()
-    state=secrets.token_urlsafe(32)
-    nonce=secrets.token_urlsafe(32)
+    state='koc_'+secrets.token_hex(32)
     verifier=secrets.token_urlsafe(48)
     challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     with LOCK:
         if len(PENDING)>=500:raise HTTPException(429,'登入請求過多，請稍後重試')
-        PENDING[digest(state)]=(nonce,verifier,time.time()+600)
-    params={'response_type':'code','client_id':CHANNEL,'redirect_uri':ORIGIN+'/auth/line/callback','state':state,'scope':'openid profile','nonce':nonce,'code_challenge':challenge,'code_challenge_method':'S256'}
-    return cookie(RedirectResponse('https://access.line.me/oauth2/v2.1/authorize?'+urlencode(params),status_code=302),STATE_COOKIE,state,600)
+        PENDING[digest(state)]=(verifier,time.time()+600)
+    params={'state':state,'challenge':challenge}
+    return cookie(RedirectResponse(BROKER+'/auth/koc/start?'+urlencode(params),status_code=302),STATE_COOKIE,state,600)
 
-def post_line(path,fields):
-    req=URLRequest('https://api.line.me'+path,data=urlencode(fields).encode(),headers={'Content-Type':'application/x-www-form-urlencoded'},method='POST')
+def post_broker(fields):
+    req=URLRequest(BROKER+'/auth/koc/exchange',data=json.dumps(fields).encode(),headers={'Content-Type':'application/json','Accept':'application/json'},method='POST')
     with urlopen(req,timeout=15) as resp:
+        if resp.geturl()!=BROKER+'/auth/koc/exchange':
+            raise ValueError('unexpected broker URL')
         return json.loads(resp.read(65536))
 
 @router.get('/auth/line/callback')
-def callback(req:Request,code:str='',state:str='',error:str=''):
+def callback(req:Request,grant:str='',state:str='',error:str=''):
     if not configured():return login_page()
     cleanup()
     saved=req.cookies.get(STATE_COOKIE,'')
     if not state or not saved or not secrets.compare_digest(state,saved):
         raise HTTPException(400,'登入驗證已失效，請重新登入')
     with LOCK:pending=PENDING.pop(digest(state),None)
-    if not pending or error or not code:
+    if not pending or error or not grant or len(grant)>4096:
         raise HTTPException(400,'登入未完成，請重新登入')
-    nonce,verifier,expiry=pending
+    verifier,expiry=pending
     try:
-        tokens=post_line('/oauth2/v2.1/token',{'grant_type':'authorization_code','code':code,'redirect_uri':ORIGIN+'/auth/line/callback','client_id':CHANNEL,'client_secret':SECRET,'code_verifier':verifier})
-        claims=post_line('/oauth2/v2.1/verify',{'id_token':tokens['id_token'],'client_id':CHANNEL,'nonce':nonce})
-        if claims.get('iss')!='https://access.line.me' or str(claims.get('aud'))!=CHANNEL or claims.get('nonce')!=nonce or int(claims.get('exp',0))<=time.time():raise ValueError()
+        claims=post_broker({'grant':grant,'state':state,'verifier':verifier})
+        if claims.get('aud')!=ORIGIN or claims.get('state')!=state or int(claims.get('exp',0))<=time.time():
+            raise ValueError()
         uid=claims['sub']
     except Exception:
-        raise HTTPException(401,'LINE 驗證失敗，請重新登入')
+        raise HTTPException(401,'LINE 共用登入驗證失敗，請重新登入')
     if uid not in ALLOWED:
         resp=HTMLResponse('<meta charset="utf-8"><h2>此 LINE 帳號未獲管理員授權</h2><a href="/admin">返回</a>',status_code=403)
         clear(resp,STATE_COOKIE)
