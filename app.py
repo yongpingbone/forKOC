@@ -3,23 +3,46 @@ from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, Response, JSONResponse
-from cryptography.fernet import Fernet
+from contextlib import contextmanager, asynccontextmanager
+import asyncio, threading
 import fitz
 from PIL import Image, ImageOps, UnidentifiedImageError
 Image.MAX_IMAGE_PIXELS=24_000_000
 ROOT=Path(__file__).parent
-DATA=Path(os.getenv('DATA_DIR',str(ROOT/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 PASSWORD=os.getenv('ADMIN_PASSWORD','')
-KEY=os.getenv('DATA_KEY','')
-if len(PASSWORD)<16 or not KEY: raise RuntimeError('Set ADMIN_PASSWORD (at least 16 characters) and DATA_KEY (Fernet key).')
-crypt=Fernet(KEY.encode()); DB=DATA/'koc.sqlite3'
-app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
-with sqlite3.connect(DB) as c:
- c.execute('CREATE TABLE IF NOT EXISTS invites (token TEXT PRIMARY KEY, label TEXT NOT NULL, created INTEGER, expires INTEGER, submitted INTEGER, payload BLOB, case_data BLOB)')
- if 'case_data' not in [r[1] for r in c.execute('PRAGMA table_info(invites)')]:c.execute('ALTER TABLE invites ADD COLUMN case_data BLOB')
+if len(PASSWORD)<16: raise RuntimeError('Set ADMIN_PASSWORD (at least 16 characters).')
+RETENTION_SECONDS=int(os.getenv('PDF_RETENTION_SECONDS','86400'))
+if not 60<=RETENTION_SECONDS<=604800: raise RuntimeError('PDF_RETENTION_SECONDS must be between 60 and 604800.')
+LOCK=threading.RLock()
+DB=sqlite3.connect(':memory:',check_same_thread=False)
+DB.row_factory=sqlite3.Row
+DB.execute('PRAGMA temp_store=MEMORY')
+DB.execute('PRAGMA secure_delete=ON')
+DB.execute('CREATE TABLE invites (token TEXT PRIMARY KEY, label TEXT NOT NULL, created INTEGER, expires INTEGER, submitted INTEGER, payload BLOB, case_data BLOB)')
+DB.commit()
 
+@contextmanager
 def db():
- c=sqlite3.connect(DB); c.row_factory=sqlite3.Row; return c
+ with LOCK, DB:
+  DB.execute('DELETE FROM invites WHERE (submitted IS NULL AND expires<?) OR (submitted IS NOT NULL AND submitted+?<=?)',(int(time.time()),RETENTION_SECONDS,int(time.time())))
+  yield DB
+
+async def cleanup_loop():
+ while True:
+  await asyncio.sleep(30)
+  with db():pass
+
+@asynccontextmanager
+async def lifespan(app):
+ task=asyncio.create_task(cleanup_loop())
+ try:yield
+ finally:
+  task.cancel()
+  try:await task
+  except asyncio.CancelledError:pass
+  with LOCK, DB:DB.execute('DELETE FROM invites')
+
+app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def auth(req):
@@ -65,12 +88,12 @@ def case_info(token:str):
  r=get_invite(token)
  if r['submitted'] or r['expires']<now():raise HTTPException(410,'連結已使用或過期')
  if not r['case_data']:raise HTTPException(409,'請管理員重新建立2027年合作案件')
- return {'case':json.loads(crypt.decrypt(r['case_data'])),'notices':notices()}
+ return {'case':json.loads(r['case_data']),'notices':notices(),'retention_seconds':RETENTION_SECONDS}
 @app.get('/api/admin/list')
 def listing(req:Request):
  auth(req)
  with db() as c: rows=c.execute('SELECT * FROM invites ORDER BY created DESC, rowid DESC').fetchall()
- return [{'id':r['token'],'label':crypt.decrypt(r['label'].encode()).decode(),'created':r['created'],'expires':r['expires'],'submitted':r['submitted'],'case':json.loads(crypt.decrypt(r['case_data'])) if r['case_data'] else None,'data':public_data(json.loads(crypt.decrypt(r['payload']))) if r['payload'] else None} for r in rows]
+ return [{'id':r['token'],'label':r['label'],'created':r['created'],'expires':r['expires'],'submitted':r['submitted'],'delete_at':r['submitted']+RETENTION_SECONDS if r['submitted'] else r['expires'],'case':json.loads(r['case_data']) if r['case_data'] else None,'data':public_data(json.loads(r['payload'])) if r['payload'] else None} for r in rows]
 @app.post('/api/admin/create')
 async def create(req:Request):
  auth(req);write_guard(req); p=await req.json();label=str(p.get('label','')).strip()[:100]
@@ -80,7 +103,7 @@ async def create(req:Request):
   case[typ]=labor_values({'reason':case['reason'],'gross':case['gross'],'tax':p.get(typ+'_tax'),'nhi':p.get(typ+'_nhi')})
  case['gross']=case['person']['gross']
  token=secrets.token_urlsafe(32)
- with db() as c:c.execute('INSERT INTO invites(token,label,created,expires,case_data) VALUES(?,?,?,?,?)',(digest(token),crypt.encrypt(label.encode()).decode(),now(),now()+7*86400,crypt.encrypt(json.dumps(case,ensure_ascii=False).encode())))
+ with db() as c:c.execute('INSERT INTO invites(token,label,created,expires,case_data) VALUES(?,?,?,?,?)',(digest(token),label,now(),now()+7*86400,json.dumps(case,ensure_ascii=False)))
  return {'path':'/fill/'+token}
 @app.delete('/api/admin/{id}')
 def revoke(id:str,req:Request):
@@ -159,14 +182,14 @@ async def submit(token:str,req:Request):
  d['consent']=True;d['labor_consent']=True;d['remit_consent']=True;d['sign_consent']=True
  d['template_sha256']={name:hashlib.sha256((ROOT/'templates'/f'{name}.pdf').read_bytes()).hexdigest() for name in ('supplier','remittance','labor_company' if d['type']=='company' else 'labor_person')}
  if not r['case_data']:raise HTTPException(409,'請重新建立案件')
- case=json.loads(crypt.decrypt(r['case_data']));d['case']=case[d['type']];d['signed_at']=now()
+ case=json.loads(r['case_data']);d['case']=case[d['type']];d['signed_at']=now()
  d['pdfs']={}
  try:
   for k in ('supplier','remittance','both'):d['pdfs'][k]=base64.b64encode(generate(d,d['signed_at'],k)).decode()
   d['pdfs']['labor']=base64.b64encode(generate_labor(d,d['case'])).decode()
  except ValueError as e:raise HTTPException(422,str(e))
  with db() as c:
-  cur=c.execute('UPDATE invites SET payload=?,submitted=? WHERE token=? AND submitted IS NULL AND expires>=?',(crypt.encrypt(json.dumps(d,ensure_ascii=False).encode()),now(),digest(token),now()))
+  cur=c.execute('UPDATE invites SET payload=?,submitted=? WHERE token=? AND submitted IS NULL AND expires>=?',(json.dumps(d,ensure_ascii=False),now(),digest(token),now()))
   if cur.rowcount!=1:raise HTTPException(409,'連結已使用或過期')
  return {'ok':True}
 
@@ -234,7 +257,7 @@ def export(id:str,kind:str,req:Request):
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404,'尚未填寫')
  try:
-  d=json.loads(crypt.decrypt(r['payload']));b=base64.b64decode(d['pdfs'][kind]) if kind in d.get('pdfs',{}) else generate(d,r['submitted'],kind)
+  d=json.loads(r['payload']);b=base64.b64decode(d['pdfs'][kind]) if kind in d.get('pdfs',{}) else generate(d,r['submitted'],kind)
  except ValueError as e:raise HTTPException(422,str(e))
  return Response(b,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="KOC-{kind}.pdf"'})
 
@@ -324,7 +347,7 @@ def export_labor(id:str,req:Request):
  auth(req)
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404,'尚未填寫')
- d=json.loads(crypt.decrypt(r['payload']))
+ d=json.loads(r['payload'])
  if 'labor' not in d.get('pdfs',{}):raise HTTPException(409,'尚未簽署2027年勞報單')
  return Response(base64.b64decode(d['pdfs']['labor']),media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="KOC-labor.pdf"'})
 
@@ -333,7 +356,7 @@ def export_package(id:str,req:Request):
  auth(req)
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404,'尚未填寫')
- d=json.loads(crypt.decrypt(r['payload']));buf=io.BytesIO()
+ d=json.loads(r['payload']);buf=io.BytesIO()
  with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
   for k,n in [('supplier','供應商基本資料'),('remittance','匯款同意書'),('labor','勞務報酬單')]:
    if k in d.get('pdfs',{}):z.writestr(n+'.pdf',base64.b64decode(d['pdfs'][k]))
@@ -347,6 +370,6 @@ def download_attachment(id:str,kind:str,req:Request):
  if kind not in PHOTO_KEYS+EXTRA_KEYS:raise HTTPException(404)
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404)
- photo=json.loads(crypt.decrypt(r['payload'])).get('photos',{}).get(kind)
+ photo=json.loads(r['payload']).get('photos',{}).get(kind)
  if not photo:raise HTTPException(404,'未上傳')
  return Response(base64.b64decode(photo),media_type='image/jpeg',headers={'Content-Disposition':f'attachment; filename="{kind}.jpg"'})

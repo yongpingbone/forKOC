@@ -1,12 +1,11 @@
 import os,tempfile,io,base64,zipfile
 from pathlib import Path
-from cryptography.fernet import Fernet
 from PIL import Image,ImageDraw
 from fastapi.testclient import TestClient
 import fitz
 with tempfile.TemporaryDirectory() as td:
  output=Path(os.getenv('KOC_TEST_OUTPUT',td));output.mkdir(parents=True,exist_ok=True)
- os.environ.update(DATA_DIR=td,ADMIN_PASSWORD='test-only-long-password-123',DATA_KEY=Fernet.generate_key().decode())
+ os.environ.update(ADMIN_PASSWORD='test-only-long-password-123')
  import app
  c=TestClient(app.app);auth=('admin',os.environ['ADMIN_PASSWORD']);headers={'X-KOC-Request':'1'}
  def image(text):
