@@ -7,10 +7,9 @@ from contextlib import contextmanager, asynccontextmanager
 import asyncio, threading
 import fitz
 from PIL import Image, ImageOps, UnidentifiedImageError
+from line_auth import router as line_router, auth, login_page, cleanup as cleanup_login
 Image.MAX_IMAGE_PIXELS=24_000_000
 ROOT=Path(__file__).parent
-PASSWORD=os.getenv('ADMIN_PASSWORD','')
-if len(PASSWORD)<16: raise RuntimeError('Set ADMIN_PASSWORD (at least 16 characters).')
 RETENTION_SECONDS=int(os.getenv('PDF_RETENTION_SECONDS','86400'))
 if not 60<=RETENTION_SECONDS<=604800: raise RuntimeError('PDF_RETENTION_SECONDS must be between 60 and 604800.')
 LOCK=threading.RLock()
@@ -31,6 +30,7 @@ async def cleanup_loop():
  while True:
   await asyncio.sleep(30)
   with db():pass
+  cleanup_login()
 
 @asynccontextmanager
 async def lifespan(app):
@@ -43,16 +43,9 @@ async def lifespan(app):
   with LOCK, DB:DB.execute('DELETE FROM invites')
 
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None,lifespan=lifespan)
+app.include_router(line_router)
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
-def auth(req):
- try:
-  scheme,raw=req.headers.get('authorization','').split(' ',1)
-  user,pw=base64.b64decode(raw,validate=True).decode().split(':',1)
-  if scheme.lower()=='basic' and hmac.compare_digest(user,'admin') and hmac.compare_digest(pw,PASSWORD):return
- except Exception:pass
- raise HTTPException(401,'管理員登入',headers={'WWW-Authenticate':'Basic realm="KOC admin", charset="UTF-8"'})
-
 def write_guard(req):
  if req.headers.get('x-koc-request')!='1':raise HTTPException(403,'Invalid request')
 
@@ -75,7 +68,10 @@ def health():return {'ok':True}
 @app.get('/')
 def home():return HTMLResponse('<meta charset=utf-8><h2>創作者合作建檔</h2><p>請使用管理員提供的專屬連結。</p><a href="/admin">管理後台</a>')
 @app.get('/admin')
-def admin(req:Request):auth(req);return HTMLResponse((ROOT/'admin.html').read_text())
+def admin(req:Request):
+ try:auth(req)
+ except HTTPException:return login_page()
+ return HTMLResponse((ROOT/'admin.html').read_text())
 @app.get('/fill/{token}')
 def form(token:str):
  r=get_invite(token)
