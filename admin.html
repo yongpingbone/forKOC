@@ -34,7 +34,7 @@ function encodeAttachment(file){return new Promise((resolve,reject)=>{const read
 function editPanel(r){
  const p=r.data.type==='person',details=node('details'),form=node('form'),grid=node('div',undefined,'edit-grid'),result=node('p',undefined,'error');
  details.append(node('summary','編輯已填寫資料'));
- if(p)details.append(node('p','修改原始個人資料或附件後，已簽名文件會保留為原始版本；更新版供應商及匯款同意書不套用原簽名，須重新請本人確認簽署。','warn'));
+ if(p)details.append(node('p','修改原始個人資料或身分證、存摺附件後，已簽名文件會保留為原始版本；更新版供應商及匯款同意書不套用原簽名，須重新請本人確認簽署。','warn'));
  const basic=['name','english','id','phone','registered','mailing','postal','landline','mobile','email','bank','branch','bank_code','account','account_name'];
  const fields=p?basic:[...basic,'representative','website','established','capital','contact','title','terms'];
  const labels={name:p?'中文姓名':'公司名稱',english:p?'英文姓名':'公司英文名稱',id:p?'身分證字號':'統一編號',phone:'電話（09開頭）',registered:p?'戶籍地址':'登記地址',mailing:'通訊地址',postal:'郵遞區號',landline:'市話',mobile:'行動電話',email:'Email',bank:'收款銀行',branch:'分行',bank_code:'銀行代碼',account:'帳號',account_name:'存摺戶名',representative:'負責人',website:'公司網址',established:'設立日期',capital:'資本額',contact:'聯絡人',title:'職稱',terms:'月結天數（選填）'};
@@ -51,7 +51,7 @@ function paymentPanel(r){
  box.append(node('h2','財務請款｜'+(p?'個人':'公司發票')));
  box.append(node('p','合作內容說明：'+(r.data.case?.reason||r.case?.reason||'')));
  function field(n,t,value){const l=node('label',n+' '),i=node('input');i.type=t;i.value=value||'';i.required=true;if(t==='number'){i.min='1';i.step='1'}l.append(i);form.append(l);return i}
- const gross=field(p?'合作金額（含稅）':'合作金額（未稅）','number',v.gross||r.case?.gross),day=field('支付日期','date',v.payment_date);
+ const reason=field('合作內容說明','text',v.reason||r.data.case?.reason||r.case?.reason);reason.maxLength=120;const gross=field(p?'合作金額（含稅）':'合作金額（未稅）','number',v.gross||r.case?.gross),day=field('支付日期','date',v.payment_date);
  const claim=p?optionSelect([['salary','個人勞報（50薪資所得）'],['9a','9A 執行業務所得']],v.claim_type||r.data.claim_type):null;
  const review=node('input'),valid=node('input'),confirmed=node('input');
  review.type=valid.type=confirmed.type='checkbox';
@@ -65,11 +65,11 @@ function paymentPanel(r){
  }
  const preview=node('button','試算','secondary');preview.type='button';const save=node('button','儲存請款資料');form.append(preview,save);
  let version='',seq=0,timer,latest=null;
- function data(){return {revision:r.data.revision||0,gross:gross.value,payment_date:day.value,claim_type:p?claim.value:'invoice',union_reviewed:review.checked,union_valid_at_payment:valid.checked,finance_confirmed:confirmed.checked,rule_version:version}}
+ function data(){return {revision:r.data.revision||0,reason:reason.value,gross:gross.value,payment_date:day.value,claim_type:p?claim.value:'invoice',union_reviewed:review.checked,union_valid_at_payment:valid.checked,finance_confirmed:confirmed.checked,rule_version:version}}
  function show(x){latest=x;version=x.rule_version||'';result.textContent=p?'年度 '+x.rule_year+'｜所得稅 NT$ '+x.tax.toLocaleString()+'｜二代健保 NT$ '+x.nhi.toLocaleString()+'｜實際匯款金額 NT$ '+x.net.toLocaleString()+'（原公版轉帳費另計）':'未稅合作金額 NT$ '+x.gross.toLocaleString()+'｜依發票辦理'}
- async function calculate(){const n=++seq;version='';latest=null;save.disabled=true;if(!gross.validity.valid||!day.validity.valid){result.textContent='請輸入合作金額及支付日期';return}try{const x=await api('/api/admin/'+r.id+'/payment-preview','POST',data());if(n===seq){show(x);save.disabled=false}}catch(e){if(n===seq)result.textContent=e.message}}
+ async function calculate(){const n=++seq;version='';latest=null;save.disabled=true;if(!reason.value.trim()||!gross.validity.valid||!day.validity.valid){result.textContent='請輸入合作金額及支付日期';return}try{const x=await api('/api/admin/'+r.id+'/payment-preview','POST',data());if(n===seq){show(x);save.disabled=false}}catch(e){if(n===seq)result.textContent=e.message}}
  function changed(resetValidity=false){++seq;clearTimeout(timer);version='';latest=null;confirmed.checked=false;if(resetValidity){valid.checked=false}valid.disabled=!review.checked;save.disabled=true;result.textContent='重新試算中…';timer=setTimeout(calculate,200)}
- gross.oninput=()=>changed();day.oninput=()=>changed(true);if(p){claim.onchange=()=>{review.checked=false;changed(true)};review.onchange=()=>changed(true);valid.onchange=()=>changed()}
+ reason.oninput=()=>changed();gross.oninput=()=>changed();day.oninput=()=>changed(true);if(p){claim.onchange=()=>{review.checked=false;changed(true)};review.onchange=()=>changed(true);valid.onchange=()=>changed()}
  preview.onclick=()=>{clearTimeout(timer);confirmed.checked=false;calculate()};
  form.onsubmit=async e=>{e.preventDefault();if(!latest||(p&&!confirmed.checked)){result.textContent='請先試算並確認財務規則';return}++seq;clearTimeout(timer);save.disabled=true;try{await api('/api/admin/'+r.id+'/payment','POST',data());await load()}catch(e){result.textContent=e.message;save.disabled=false}};
  box.append(form,result);if(p)box.append(node('small','規則依付款日期自動套用；尚未設定的年度禁止試算與產生勞報。'));
