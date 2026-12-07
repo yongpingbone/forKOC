@@ -1,0 +1,26 @@
+{
+  "2026": {
+    "salary_tax_min": 90501,
+    "salary_tax_rate": "5",
+    "nine_a_tax_rate": "10",
+    "nine_a_tax_exemption": 2000,
+    "nine_a_threshold_basis": "raw",
+    "tax_rounding": "half_up",
+    "salary_nhi_min": 29500,
+    "nine_a_nhi_min": 20000,
+    "nhi_rate": "2.11",
+    "nhi_cap": 10000000
+  },
+  "2027": {
+    "salary_tax_min": 90501,
+    "salary_tax_rate": "5",
+    "nine_a_tax_rate": "10",
+    "nine_a_tax_exemption": 2000,
+    "nine_a_threshold_basis": "raw",
+    "tax_rounding": "half_up",
+    "salary_nhi_min": 30900,
+    "nine_a_nhi_min": 20000,
+    "nhi_rate": "2.11",
+    "nhi_cap": 10000000
+  }
+}
