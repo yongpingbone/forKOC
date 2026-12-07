@@ -58,6 +58,8 @@ with TestClient(app.app,base_url='https://koc.beybey.app') as c:
   assert c.get('/auth/line/callback',params={'state':p['state'][0],'code':'fake'},follow_redirects=False).status_code==303
  assert c.get('/api/admin/list').status_code==200
  assert c.get('/auth/access').json()=={'owner':False}
+ annual=c.get('/api/admin/tax-rules');assert annual.status_code==200
+ assert c.post('/api/admin/tax-rules/2026',headers=h,json=annual.json()['rules']['2026']).status_code==403
  assert c.post('/auth/access/invitations',headers=h,json={'label':'Unauthorized'}).status_code==403
  assert c.get('/auth/line',params={'invite':token},follow_redirects=False).status_code==410
  member_cookies=dict(c.cookies)
