@@ -101,7 +101,7 @@ def listing(req:Request):
 @app.post('/api/admin/create')
 async def create(req:Request):
  auth(req);write_guard(req); p=await req.json();label=str(p.get('label','')).strip()[:100]
- if not label:raise HTTPException(400,'請輸入創作者名稱')
+ if not label:raise HTTPException(400,'請輸入合作對象名稱')
  case=case_values(p)
  token=secrets.token_urlsafe(32);case_id=secrets.token_hex(32);t=now()
  with db() as c:c.execute('INSERT INTO invites(token,link_hash,link_token,label,created,expires,case_data) VALUES(?,?,?,?,?,?,?)',(case_id,digest(token),token,label,t,t+LINK_TTL_SECONDS,json.dumps(case,ensure_ascii=False)))
@@ -167,7 +167,11 @@ def normalize_photo(value):
   if len(raw)>6_000_000:raise ValueError()
   with Image.open(io.BytesIO(raw)) as im:
    if im.format not in ('JPEG','PNG','WEBP') or im.width*im.height>24_000_000:raise ValueError()
-   im=ImageOps.exif_transpose(im).convert('RGB');im.thumbnail((2200,2200))
+   im=ImageOps.exif_transpose(im)
+   if im.mode in ('RGBA','LA') or 'transparency' in im.info:
+    rgba=im.convert('RGBA');bg=Image.new('RGBA',rgba.size,'white');bg.alpha_composite(rgba);im=bg.convert('RGB')
+   else:im=im.convert('RGB')
+   im.thumbnail((2200,2200))
    f=io.BytesIO();im.save(f,format='JPEG',quality=90,optimize=True)
    return base64.b64encode(f.getvalue()).decode('ascii')
  except (ValueError,OSError,Image.DecompressionBombError,UnidentifiedImageError):raise HTTPException(400,'照片格式錯誤，請上傳 JPG、PNG 或 WebP')
