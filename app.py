@@ -168,7 +168,7 @@ def validate(p,require_consent=True):
 PHOTO_KEYS=('id_front','id_back','passbook')
 EXTRA_KEYS=('registration','union_proof','company_stamp','representative_stamp','invoice_stamp')
 def public_data(d):
- return {**{k:v for k,v in d.items() if k not in ('photos','signature','pdfs','original_pdfs','edit_history')},'attachments':list(d.get('photos',{})),'labor_ready':d['type']=='person' and labor_ready(d),'original_signed_available':bool(d.get('original_pdfs')),'edit_count':len(d.get('edit_history',[]))}
+ return {**{k:v for k,v in d.items() if k not in ('photos','signature','pdfs','original_pdfs','edit_history','original_name')},'attachments':list(d.get('photos',{})),'labor_ready':d['type']=='person' and labor_ready(d),'original_signed_available':bool(d.get('original_pdfs')),'edit_count':len(d.get('edit_history',[]))}
 
 def normalize_photo(value):
  if not isinstance(value,str) or len(value)>8_000_000:raise HTTPException(400,'照片大小不得超過 6 MB')
@@ -354,7 +354,7 @@ def export(id:str,kind:str,req:Request):
   if kind.startswith('original_'):
    data=d.get('original_pdfs',{}).get(kind.removeprefix('original_'))
    if not data:raise HTTPException(404,'無原始簽署文件')
-   return download_response(base64.b64decode(data),document_name(d,'原始簽署-'+('供應商基本資料' if kind=='original_supplier' else '匯款同意書'),'pdf'),'application/pdf')
+   return download_response(base64.b64decode(data),document_name({'name':d.get('original_name',d['name'])},'原始簽署-'+('供應商基本資料' if kind=='original_supplier' else '匯款同意書'),'pdf'),'application/pdf')
   b=base64.b64decode(d['pdfs'][kind]) if kind in d.get('pdfs',{}) else attachment_pdf(d) if kind=='attachments' else generate(d,r['submitted'],kind)
  except ValueError as e:raise HTTPException(422,str(e))
  return download_response(b,document_name(d,{'supplier':'供應商基本資料','remittance':'匯款同意書','attachments':'建檔證明文件附件','both':'合併建檔資料'}[kind],'pdf'),'application/pdf')
@@ -385,12 +385,13 @@ async def update_rules(year:str,req:Request):
 def payment_values(d, payload):
  if not isinstance(payload,dict):raise HTTPException(400,'資料格式錯誤')
  gross=positive_amount(payload.get('gross'))
+ reason=case_values({'reason':payload.get('reason',d['case']['reason']),'gross':gross})['reason']
  try:day=date.fromisoformat(str(payload.get('payment_date','')))
  except ValueError:raise HTTPException(400,'請輸入有效支付日期')
  typ=payload.get('claim_type',d['claim_type'])
  if d['type']=='company':
   if typ!='invoice':raise HTTPException(400,'公司只能使用發票請款')
-  return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'未稅','union_verified':False,'tax':None,'nhi':None,'net':None,'reason':d['case']['reason']}
+  return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'未稅','union_verified':False,'tax':None,'nhi':None,'net':None,'reason':reason}
  if typ not in ('salary','9a'):raise HTTPException(400,'請款類別不明')
  reviewed=payload.get('union_reviewed',False);valid=payload.get('union_valid_at_payment',False)
  if type(reviewed) is not bool or type(valid) is not bool:raise HTTPException(400,'工會證明欄位錯誤')
@@ -399,7 +400,7 @@ def payment_values(d, payload):
  union=reviewed and valid
  try:rule=tax_rules.get(day.year);values=tax_rules.calculate(gross,typ,union,rule)
  except ValueError as e:raise HTTPException(400,str(e))
- return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'含稅','union_reviewed':reviewed,'union_valid_at_payment':valid,'union_verified':union,**values,'reason':d['case']['reason'],'rule_year':day.year,'rule':rule,'rule_version':tax_rules.version(rule),'finance_confirmed':payload.get('finance_confirmed') is True}
+ return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'含稅','union_reviewed':reviewed,'union_valid_at_payment':valid,'union_verified':union,**values,'reason':reason,'rule_year':day.year,'rule':rule,'rule_version':tax_rules.version(rule),'finance_confirmed':payload.get('finance_confirmed') is True}
 
 def get_submitted(id):
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
@@ -427,13 +428,13 @@ async def save_payment(id:str,req:Request):
  if d['type']=='person':
   if not v['finance_confirmed']:raise HTTPException(400,'請先確認適用扣繳規則及工會資格')
   if p.get('rule_version')!=v['rule_version']:raise HTTPException(409,'年度規則已更新或尚未試算，請重新試算及確認')
- d['claim_type']=v['claim_type'];d['payment_record']=v;d['revision']=d.get('revision',0)+1
+ d['claim_type']=v['claim_type'];d['case']['reason']=v['reason'];d['payment_record']=v;d['revision']=d.get('revision',0)+1
  d['pdfs'].pop('labor',None)
  if d['type']=='person':
   try:d['pdfs']['labor']=base64.b64encode(generate_labor(d,v)).decode()
   except ValueError as e:raise HTTPException(422,str(e))
  with db() as c:
-  cur=c.execute('UPDATE invites SET payload=? WHERE token=? AND payload=?',(json.dumps(d,ensure_ascii=False),id,r['payload']))
+  cur=c.execute('UPDATE invites SET payload=?,case_data=? WHERE token=? AND payload=?',(json.dumps(d,ensure_ascii=False),json.dumps(d['case'],ensure_ascii=False),id,r['payload']))
   if cur.rowcount!=1:raise HTTPException(409,'案件已變更或清除，請重新整理')
  return v
 
@@ -454,8 +455,9 @@ async def edit_data(id:str,req:Request):
  if set(photos)-set(photo_keys):raise HTTPException(400,'不允許修改該附件')
  replacements={k:(normalize_registration(v) if k=='registration' else normalize_photo(v)) for k,v in photos.items()}
  if not changed and not replacements:return {'ok':True,'revision':d.get('revision',0)}
- if d['type']=='person' and d.get('signature'):
+ if d['type']=='person' and d.get('signature') and (changed or set(replacements)-{'union_proof'}):
   d['original_pdfs']={k:d['pdfs'][k] for k in ('supplier','remittance') if k in d['pdfs']}
+  d['original_name']=d['name']
   d.pop('signature',None);d['signature_status']='needs_resign'
  d.update(candidate);d['photos'].update(replacements)
  for k in ('company_stamp','representative_stamp','invoice_stamp'):d['photos'].pop(k,None)
