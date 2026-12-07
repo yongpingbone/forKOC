@@ -179,6 +179,7 @@ def normalize_registration(value):
  except (ValueError,TypeError):raise HTTPException(400,'登記表格式錯誤')
  if len(raw)>6_000_000:raise HTTPException(400,'登記表大小不得超過6 MB')
  if not raw.startswith(b'%PDF-'):
+  if not (raw.startswith(b'\xff\xd8\xff') or raw.startswith(b'\x89PNG\r\n\x1a\n')):raise HTTPException(400,'登記表僅支援 JPG、PNG、PDF')
   return normalize_photo(value)
  try:
   with fitz.open(stream=raw,filetype='pdf') as src, fitz.open() as out:
@@ -199,19 +200,28 @@ def is_pdf(data):
 
 def attachment_pdf(d):
  photos=d.get('photos',{})
- out=fitz.open()
- keys=[('id_front','身分證正面'),('id_back','身分證反面'),('passbook','存摺封面'),('union_proof','職業工會證明')] if d['type']=='person' else [('registration','經濟部變更事項登記表'),('passbook','存摺封面')]
- for k,label in keys:
-  data=photos.get(k)
-  if not data:continue
-  if k=='registration' and is_pdf(data):
-   with fitz.open(stream=base64.b64decode(data),filetype='pdf') as src:out.insert_pdf(src)
+ with fitz.open() as out:
+  if d['type']=='person':
+   groups=[[('id_front','身分證正面'),('id_back','身分證反面')],[('passbook','存摺封面'),('union_proof','職業工會證明')]]
   else:
+   reg=photos.get('registration')
+   if reg and is_pdf(reg):
+    with fitz.open(stream=base64.b64decode(reg),filetype='pdf') as src:out.insert_pdf(src)
+    groups=[[('passbook','存摺封面')]]
+   else:groups=[[('registration','經濟部變更事項登記表')],[('passbook','存摺封面')]]
+  for group in groups:
+   items=[(k,label) for k,label in group if photos.get(k)]
+   if not items:continue
    page=out.new_page(width=595,height=842)
-   page.insert_textbox(fitz.Rect(36,32,559,75),label,fontname='china-t',fontsize=18,align=1)
-   image_at(page,data,(36,82,559,806))
- if not len(out):out.close();raise ValueError('尚未提供附件')
- b=out.tobytes(garbage=4,deflate=True);out.close();return b
+   page.insert_textbox(fitz.Rect(36,30,559,65),'建檔證明文件附件',fontname='china-t',fontsize=18,align=1)
+   page.insert_textbox(fitz.Rect(36,66,559,88),'僅供本次合作建檔及付款作業使用',fontname='china-t',fontsize=10,align=1)
+   for i,(k,label) in enumerate(items):
+    y=103+i*355
+    page.insert_text((40,y+16),label,fontname='china-t',fontsize=14)
+    rect=fitz.Rect(40,y+27,555,y+337 if len(items)==2 else 795)
+    page.insert_image(rect,stream=base64.b64decode(photos[k]),keep_proportion=True)
+  if not len(out):raise ValueError('尚未提供附件')
+  return out.tobytes(garbage=4,deflate=True)
 
 def merge_pdfs(*parts):
  with fitz.open() as out:
@@ -298,7 +308,7 @@ def generate(d,t,kind='both'):
   stamp(p,yr,292,82,18,19,9);stamp(p,'年',310,82,11,19,9);stamp(p,mo,323,82,12,19,9);stamp(p,'月',336,82,11,19,9);stamp(p,day,350,82,12,19,9);stamp(p,'日',364,82,11,19,9)
   s('name',247,102,137,28);s('id',454,102,96,28)
   s('representative',102,130,63,27);s('contact',215,130,39,27)
-  s('mobile' if d.get('mobile') else 'phone',260,141,159,15);s('fax',455,130,95,27)
+  s('mobile' if d.get('mobile') else 'landline' if d.get('landline') else 'phone',260,141,159,15);s('fax',455,130,95,27)
   s('email',119,185,430,23);s('mailing',170,208,379,27)
   stamp(p,'TWD',373,235,175,17,9)
   s('account_name',134,253,414,26);s('account_english',134,280,414,24)
@@ -308,7 +318,10 @@ def generate(d,t,kind='both'):
   p.draw_rect(fitz.Rect(119,356,186,374),color=None,fill=(1,1,1),overlay=True)
   s('bank_code',120,352,66,25);s('swift',382,352,166,25)
   s('account',111,377,437,26)
-  if d.get('postal'):stamp(p,d['postal'],124,210,43,22,8)
+  if d.get('postal'):
+   # Clear the legacy postal-code squares without touching the address label or row borders.
+   p.draw_rect(fitz.Rect(121.5,211,166,231),color=None,fill=(1,1,1),overlay=True)
+   stamp(p,d['postal'],123,208,42,27,9)
   if d['type']=='person' and d.get('signature'):image_at(p,d['signature'],(235,565,375,670))
   elif d['type']=='company':
    for k,x in [('company_stamp',65),('representative_stamp',232),('invoice_stamp',398)]:
@@ -352,7 +365,7 @@ def payment_values(d, payload):
  if day.year not in (2026,2027):raise HTTPException(400,'個人扣繳目前只支援2026及2027支付年度，其他年度請由財務確認新規則')
  union=payload.get('union_verified',False)
  if type(union) is not bool:raise HTTPException(400,'工會證明欄位錯誤')
- # 2027 threshold follows the supplied master; finance verifies before saving.
+ # 2026: MOF FAQ 1505 confirms 90,501. 2027: supplied master and unchanged annual exemptions; formal withholding table requires finance verification.
  threshold=90501
  minimum=29500 if day.year==2026 else 30900
  tax=(gross*5+50)//100 if typ=='salary' and gross>=threshold else (gross*10+50)//100 if typ=='9a' and gross>20000 else 0
@@ -504,7 +517,7 @@ def export_package(id:str,req:Request):
 @app.get('/api/admin/attachment/{id}/{kind}')
 def download_attachment(id:str,kind:str,req:Request):
  auth(req)
- if kind not in PHOTO_KEYS+EXTRA_KEYS:raise HTTPException(404)
+ if kind not in PHOTO_KEYS+('registration','union_proof'):raise HTTPException(404)
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404)
  photo=json.loads(r['payload']).get('photos',{}).get(kind)
