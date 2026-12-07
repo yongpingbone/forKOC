@@ -458,7 +458,7 @@ async def edit_data(id:str,req:Request):
  if d['type']=='person' and d.get('signature') and (changed or set(replacements)-{'union_proof'}):
   d['original_pdfs']={k:d['pdfs'][k] for k in ('supplier','remittance') if k in d['pdfs']}
   d['original_name']=d['name']
-  d.pop('signature',None);d['signature_status']='needs_resign'
+  d.pop('signature',None);d['signature_status']='needs_resign';d['consent']=False;d['remit_consent']=False
  d.update(candidate);d['photos'].update(replacements)
  for k in ('company_stamp','representative_stamp','invoice_stamp'):d['photos'].pop(k,None)
  d['revision']=d.get('revision',0)+1
