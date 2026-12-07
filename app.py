@@ -168,7 +168,7 @@ def validate(p,require_consent=True):
 PHOTO_KEYS=('id_front','id_back','passbook')
 EXTRA_KEYS=('registration','union_proof','company_stamp','representative_stamp','invoice_stamp')
 def public_data(d):
- return {**{k:v for k,v in d.items() if k not in ('photos','signature','pdfs','original_pdfs')},'attachments':list(d.get('photos',{}))}
+ return {**{k:v for k,v in d.items() if k not in ('photos','signature','pdfs','original_pdfs','edit_history')},'attachments':list(d.get('photos',{})),'labor_ready':d['type']=='person' and labor_ready(d),'original_signed_available':bool(d.get('original_pdfs')),'edit_count':len(d.get('edit_history',[]))}
 
 def normalize_photo(value):
  if not isinstance(value,str) or len(value)>8_000_000:raise HTTPException(400,'照片大小不得超過 6 MB')
@@ -371,44 +371,63 @@ def positive_amount(value):
  if not re.fullmatch(r'\d{1,9}',v) or int(v)<=0:raise HTTPException(400,'合作金額請輸入正整數（最多9位）')
  return int(v)
 
+@app.get('/api/admin/tax-rules')
+def list_rules(req:Request):
+ auth(req)
+ return {'rules':tax_rules.all_rules()}
+
+@app.post('/api/admin/tax-rules/{year}')
+async def update_rules(year:str,req:Request):
+ owner(req);write_guard(req)
+ try:return {'year':year,'rule':tax_rules.save(year,await bounded_json(req,10000))}
+ except ValueError as e:raise HTTPException(400,str(e))
+
 def payment_values(d, payload):
  if not isinstance(payload,dict):raise HTTPException(400,'資料格式錯誤')
  gross=positive_amount(payload.get('gross'))
- try:
-  day=date.fromisoformat(str(payload.get('payment_date','')))
+ try:day=date.fromisoformat(str(payload.get('payment_date','')))
  except ValueError:raise HTTPException(400,'請輸入有效支付日期')
- typ=d['claim_type']
- if typ=='invoice':
+ typ=payload.get('claim_type',d['claim_type'])
+ if d['type']=='company':
+  if typ!='invoice':raise HTTPException(400,'公司只能使用發票請款')
   return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'未稅','union_verified':False,'tax':None,'nhi':None,'net':None,'reason':d['case']['reason']}
  if typ not in ('salary','9a'):raise HTTPException(400,'請款類別不明')
- if day.year not in (2026,2027):raise HTTPException(400,'個人扣繳目前只支援2026及2027支付年度，其他年度請由財務確認新規則')
- union=payload.get('union_verified',False)
- if type(union) is not bool:raise HTTPException(400,'工會證明欄位錯誤')
- # 2026: MOF FAQ 1505 confirms 90,501. 2027: supplied master and unchanged annual exemptions; formal withholding table requires finance verification.
- threshold=90501
- minimum=29500 if day.year==2026 else 30900
- tax=(gross*5+50)//100 if typ=='salary' and gross>=threshold else (gross*10+50)//100 if typ=='9a' and gross>20000 else 0
- nhi_min=minimum if typ=='salary' else 20000
- nhi=0 if union or gross<nhi_min else (min(gross,10000000)*211+5000)//10000
- return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'含稅','union_verified':union,'tax':tax,'nhi':nhi,'net':gross-tax-nhi,'reason':d['case']['reason'],'salary_threshold':threshold,'nhi_minimum':nhi_min,'rule_year':day.year,'finance_confirmed':payload.get('finance_confirmed') is True}
+ reviewed=payload.get('union_reviewed',False);valid=payload.get('union_valid_at_payment',False)
+ if type(reviewed) is not bool or type(valid) is not bool:raise HTTPException(400,'工會證明欄位錯誤')
+ if (reviewed or valid) and not d.get('photos',{}).get('union_proof'):raise HTTPException(400,'尚未上傳工會證明，不可核准免扣')
+ if valid and not reviewed:raise HTTPException(400,'請先審核工會證明，再確認付款時仍具免扣資格')
+ union=reviewed and valid
+ try:rule=tax_rules.get(day.year);values=tax_rules.calculate(gross,typ,union,rule)
+ except ValueError as e:raise HTTPException(400,str(e))
+ return {'gross':gross,'payment_date':day.isoformat(),'claim_type':typ,'amount_basis':'含稅','union_reviewed':reviewed,'union_valid_at_payment':valid,'union_verified':union,**values,'reason':d['case']['reason'],'rule_year':day.year,'rule':rule,'rule_version':tax_rules.version(rule),'finance_confirmed':payload.get('finance_confirmed') is True}
 
 def get_submitted(id):
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404,'尚未填寫或資料已清除')
  return r
 
+def check_revision(d,p):
+ if type(p.get('revision')) is not int or p['revision']!=d.get('revision',0):
+  raise HTTPException(409,'案件已更新，請重新整理再操作')
+
 @app.post('/api/admin/{id}/payment-preview')
 async def preview_payment(id:str,req:Request):
  auth(req);write_guard(req);p=await bounded_json(req,10000)
  d=json.loads(get_submitted(id)['payload'])
+ if not isinstance(p,dict):raise HTTPException(400,'資料格式錯誤')
+ check_revision(d,p)
  return payment_values(d,p)
 
 @app.post('/api/admin/{id}/payment')
 async def save_payment(id:str,req:Request):
  auth(req);write_guard(req);p=await bounded_json(req,10000)
- r=get_submitted(id);d=json.loads(r['payload']);v=payment_values(d,p)
- if d['type']=='person' and not v['finance_confirmed']:raise HTTPException(400,'請先確認適用扣繳規則及工會資格')
- d['payment_record']=v
+ r=get_submitted(id);d=json.loads(r['payload'])
+ if not isinstance(p,dict):raise HTTPException(400,'資料格式錯誤')
+ check_revision(d,p);v=payment_values(d,p)
+ if d['type']=='person':
+  if not v['finance_confirmed']:raise HTTPException(400,'請先確認適用扣繳規則及工會資格')
+  if p.get('rule_version')!=v['rule_version']:raise HTTPException(409,'年度規則已更新或尚未試算，請重新試算及確認')
+ d['claim_type']=v['claim_type'];d['payment_record']=v;d['revision']=d.get('revision',0)+1
  d['pdfs'].pop('labor',None)
  if d['type']=='person':
   try:d['pdfs']['labor']=base64.b64encode(generate_labor(d,v)).decode()
@@ -417,6 +436,46 @@ async def save_payment(id:str,req:Request):
   cur=c.execute('UPDATE invites SET payload=? WHERE token=? AND payload=?',(json.dumps(d,ensure_ascii=False),id,r['payload']))
   if cur.rowcount!=1:raise HTTPException(409,'案件已變更或清除，請重新整理')
  return v
+
+@app.post('/api/admin/{id}/edit')
+async def edit_data(id:str,req:Request):
+ uid=auth(req);write_guard(req)
+ p=await bounded_json(req)
+ if not isinstance(p,dict) or not isinstance(p.get('fields'),dict):raise HTTPException(400,'資料格式錯誤')
+ r=get_submitted(id);d=json.loads(r['payload']);check_revision(d,p)
+ fields=p['fields'];allowed=set(COMMON+OPTIONAL)-{'contact','website','terms'} if d['type']=='person' else set(COMMON+COMPANY+OPTIONAL)
+ if set(fields)-allowed:raise HTTPException(400,'不允許修改該欄位')
+ if any(not isinstance(v,str) for v in fields.values()):raise HTTPException(400,'欄位必須為文字')
+ candidate=validate({**d,**fields},require_consent=False)
+ changed=[k for k in allowed if candidate.get(k)!=d.get(k)]
+ photos=p.get('photos',{})
+ if not isinstance(photos,dict):raise HTTPException(400,'附件格式錯誤')
+ photo_keys=('passbook','registration') if d['type']=='company' else PHOTO_KEYS+('union_proof',)
+ if set(photos)-set(photo_keys):raise HTTPException(400,'不允許修改該附件')
+ replacements={k:(normalize_registration(v) if k=='registration' else normalize_photo(v)) for k,v in photos.items()}
+ if not changed and not replacements:return {'ok':True,'revision':d.get('revision',0)}
+ if d['type']=='person' and d.get('signature'):
+  d['original_pdfs']={k:d['pdfs'][k] for k in ('supplier','remittance') if k in d['pdfs']}
+  d.pop('signature',None);d['signature_status']='needs_resign'
+ d.update(candidate);d['photos'].update(replacements)
+ for k in ('company_stamp','representative_stamp','invoice_stamp'):d['photos'].pop(k,None)
+ d['revision']=d.get('revision',0)+1
+ d.setdefault('edit_history',[]).append({'at':now(),'actor':digest(uid),'fields':sorted(changed),'attachments':sorted(replacements)})
+ if d.get('payment_record'):
+  d['payment_record']['finance_confirmed']=False
+  d['payment_record']['union_reviewed']=False;d['payment_record']['union_valid_at_payment']=False;d['payment_record']['union_verified']=False
+ d['pdfs'].pop('labor',None)
+ rebuild_documents(d)
+ with db() as c:
+  cur=c.execute('UPDATE invites SET payload=? WHERE token=? AND payload=?',(json.dumps(d,ensure_ascii=False),id,r['payload']))
+  if cur.rowcount!=1:raise HTTPException(409,'案件已變更或清除，請重新整理')
+ return {'ok':True,'revision':d['revision'],'signature_status':d.get('signature_status')}
+
+def labor_ready(d):
+ v=d.get('payment_record',{})
+ if not v.get('finance_confirmed') or not d.get('pdfs',{}).get('labor'):return False
+ try:return v.get('rule_version')==tax_rules.version(tax_rules.get(v['rule_year']))
+ except (KeyError,ValueError):return False
 
 def chinese_amount(n):
  if n==0:return '零元整'
@@ -482,6 +541,30 @@ def insert_payment_date(page, value):
    return
  raise ValueError('找不到原始勞報單匯款日期欄，請確認PDF母版')
 
+def rewrite_labor_rules(p,v):
+ # Rebuild only the rate labels and rules paragraph. Preserve the master grid and consent/signature fields.
+ q=v['rule'];salary=v['claim_type']=='salary'
+ tax_rate=q['salary_tax_rate' if salary else 'nine_a_tax_rate']
+ boxes=[(fitz.Rect(205,261,294,282),'扣繳'+tax_rate+'%所得稅'),
+        (fitz.Rect(386,261,478,282),'扣繳'+q['nhi_rate']+'%健保費')]
+ note=fitz.Rect(28,313,567,401)
+ for rect,_ in boxes:p.add_redact_annot(rect,fill=(1,1,1),cross_out=False)
+ p.add_redact_annot(note,fill=(1,1,1),cross_out=False)
+ p.apply_redactions(images=0,graphics=0,text=0)
+ for rect,label in boxes:
+  size=min(8.2,rect.width/(len(label)+1))
+  if p.insert_textbox(rect+(2,3,-2,0),label,fontname='china-t',fontsize=size,color=(0.12,0.15,0.6),align=1)<0:raise ValueError('費率欄位無法完整置入')
+ if salary:
+  t=f"1. 依薪資所得扣繳辦法，{v['rule_year']}年度非每月給付薪資及兼職所得，單次給付達{q['salary_tax_min']:,}元，按全額{tax_rate}%扣繳所得稅，未達免扣。"
+ else:
+  basis='未取整稅額' if q['nine_a_threshold_basis']=='raw' else '取整後稅額'
+  t=f"1. 依各類所得扣繳率標準，{v['rule_year']}年度執行業務所得按全額{tax_rate}%計算，{basis}不超過{q['nine_a_tax_exemption']:,}元免扣。"
+ t+=f"\n2. 依全民健康保險法，單次給付達{v['nhi_minimum']:,}元，按計費基數{q['nhi_rate']}%扣補充保費；基數上限{q['nhi_cap']:,}元。\n3. 經審核且付款時仍符合補充保費免扣資格者，免扣補充保費。"
+ rect=fitz.Rect(43,316,560,401)
+ for size in (9,8.5,8,7.5):
+  if p.insert_textbox(rect,t,fontname='china-t',fontsize=size,color=(0.12,0.15,0.6),lineheight=1.3)>=0:break
+ else:raise ValueError('年度規則文字無法完整置入勞報單')
+
 def generate_labor(d,values):
  if d['type']!='person' or d['claim_type'] not in ('salary','9a'):raise ValueError('公司不產生勞務報酬單')
  if any(k not in d.get('photos',{}) for k in ('id_front','id_back')):raise ValueError('缺少身分證正反面')
@@ -500,6 +583,7 @@ def generate_labor(d,values):
  white((89,285,382,307));put('新台幣'+chinese_amount(values['net']),91,285,288,23)
  white((416,285,567,307));put(f"{values['net']:,}",419,285,145,23)
  # Never reuse the onboarding signature/date or precheck the labor consent.
+ rewrite_labor_rules(p,values)
  insert_payment_date(p,values['payment_date'])
  # Both ID images belong immediately below the original attachment heading.
  image_at(p,d['photos']['id_front'],(45,678,293,815))
