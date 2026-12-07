@@ -1,5 +1,7 @@
 import os, sqlite3, secrets, hashlib, hmac, json, time, re, base64, io, html, zipfile
 from pathlib import Path
+from urllib.parse import quote
+import tax_rules
 from datetime import datetime, timezone, timedelta, date
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, Response, JSONResponse
@@ -7,7 +9,7 @@ from contextlib import contextmanager, asynccontextmanager
 import asyncio, threading
 import fitz
 from PIL import Image, ImageOps, UnidentifiedImageError
-from line_auth import router as line_router, auth, login_page, cleanup as cleanup_login
+from line_auth import router as line_router, auth, owner, login_page, cleanup as cleanup_login
 Image.MAX_IMAGE_PIXELS=24_000_000
 ROOT=Path(__file__).parent
 RETENTION_SECONDS=int(os.getenv('PDF_RETENTION_SECONDS','86400'))
@@ -70,7 +72,7 @@ async def headers(request,call_next):
 @app.get('/health')
 def health():return {'ok':True}
 @app.get('/')
-def home():return HTMLResponse('<meta charset=utf-8><h2>創作者合作建檔</h2><p>請使用管理員提供的專屬連結。</p><a href="/admin">管理後台</a>')
+def home():return HTMLResponse('<meta charset=utf-8><h2>合作資料建檔</h2><p>請使用管理員提供的專屬連結。</p><a href="/admin">管理後台</a>')
 @app.get('/admin')
 def admin(req:Request):
  try:auth(req)
@@ -90,7 +92,7 @@ def form(token:str):
 def case_info(token:str):
  r=get_invite(token)
  if r['submitted'] or r['expires']<=now():raise HTTPException(410,'連結已使用或失效')
- if not r['case_data']:raise HTTPException(409,'請管理員重新建立2027年合作案件')
+ if not r['case_data']:raise HTTPException(409,'請管理員重新建立合作案件')
  return {'case':json.loads(r['case_data']),'notices':notices(),'retention_seconds':RETENTION_SECONDS}
 @app.get('/api/admin/list')
 def listing(req:Request):
@@ -128,7 +130,7 @@ COMMON=['name','english','id','phone','registered','mailing','contact','landline
 COMPANY=['representative','website','established','capital','title','terms']
 OPTIONAL=['english','landline','mobile','website','fax','bank_english','account_english','swift','postal','extension','terms','note']
 
-def validate(p):
+def validate(p,require_consent=True):
  if not isinstance(p,dict) or p.get('type') not in ('person','company'):raise HTTPException(400,'請選擇身分')
  typ=p['type']; fields=COMMON+COMPANY+OPTIONAL
  d={k:str(p.get(k,'')).strip() for k in fields};d['type']=typ
@@ -141,24 +143,32 @@ def validate(p):
  else:d['claim_type']='invoice'
  required=['name','id','phone','registered','mailing','postal','contact','email','bank','branch','bank_code','account','account_name','payment']
  if typ=='person':required+=['english']
- else:required+=['representative','established','capital','title','terms']
+ else:required+=['representative','established','capital','title']
  if any(not d[k] for k in required):raise HTTPException(400,'請填寫必填欄位')
  if not re.fullmatch(r'(?:[0-9]{3}|[0-9]{5}|[0-9]{6})',d['postal']):raise HTTPException(400,'郵遞區號請輸入3、5或6位數字')
  if not(d['mobile'] or d['landline']):raise HTTPException(400,'市話、行動電話務必擇一填寫。')
+ for k in ('phone','mobile'):
+  if d[k] and not re.fullmatch(r'09[0-9]{8}',d[k]):raise HTTPException(400,'＊請填寫正確的電話格式：09開頭的10位數字')
+ if d['landline'] and not re.fullmatch(r'0[1-8][0-9]{7,8}',d['landline']):raise HTTPException(400,'請填寫正確的市話格式：含區碼9或10位數字')
+ if typ=='company':
+  try:date.fromisoformat(d['established'])
+  except ValueError:raise HTTPException(400,'設立日期格式錯誤')
+  if not re.fullmatch(r'[0-9]{1,15}',d['capital']):raise HTTPException(400,'資本額請輸入整數')
+  if d['website'] and not re.fullmatch(r'https?://[^\s]+',d['website']):raise HTTPException(400,'公司網址請輸入 http:// 或 https:// 開頭的網址')
  if typ=='person' and not re.fullmatch(r'[A-Z][12]\d{8}',d['id'].upper()):raise HTTPException(400,'身分證格式錯誤')
  if typ=='company' and not re.fullmatch(r'\d{8}',d['id']):raise HTTPException(400,'統一編號須為八碼')
  if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',d['email']):raise HTTPException(400,'Email 格式錯誤')
  if not re.fullmatch(r'\d{3}(?:\d{4})?',d['bank_code']):raise HTTPException(400,'銀行代碼須為三碼或七碼')
  if not re.fullmatch(r'\d{5,20}',d['account']):raise HTTPException(400,'銀行帳號請輸入數字，不含空格或符號')
  if d['payment']!='匯款':raise HTTPException(400,'本線上流程的勞報單為銀行轉帳；支票案件請聯絡財務另行辦理')
- if typ=='company' and not re.fullmatch(r'\d{1,3}',d['terms']):raise HTTPException(400,'月結天數請輸入數字')
- if p.get('consent') is not True or p.get('remit_consent') is not True or p.get('labor_consent' if typ=='person' else 'stamp_consent') is not True:raise HTTPException(400,'請完成三項資料確認及授權')
+ if typ=='company' and d['terms'] and not re.fullmatch(r'\d{1,3}',d['terms']):raise HTTPException(400,'月結天數請輸入數字')
+ if require_consent and (p.get('consent') is not True or p.get('remit_consent') is not True or (typ=='person' and p.get('labor_consent') is not True)):raise HTTPException(400,'請完成資料確認')
  return d
 
 PHOTO_KEYS=('id_front','id_back','passbook')
 EXTRA_KEYS=('registration','union_proof','company_stamp','representative_stamp','invoice_stamp')
 def public_data(d):
- return {**{k:v for k,v in d.items() if k not in ('photos','signature','pdfs')},'attachments':list(d.get('photos',{}))}
+ return {**{k:v for k,v in d.items() if k not in ('photos','signature','pdfs','original_pdfs')},'attachments':list(d.get('photos',{}))}
 
 def normalize_photo(value):
  if not isinstance(value,str) or len(value)>8_000_000:raise HTTPException(400,'照片大小不得超過 6 MB')
@@ -202,30 +212,38 @@ def normalize_registration(value):
 def is_pdf(data):
  return base64.b64decode(data[:12]).startswith(b'%PDF-')
 
-def attachment_pdf(d):
- photos=d.get('photos',{})
+def standalone_attachment(d,k):
+ data=d.get('photos',{}).get(k)
+ if not data:raise HTTPException(404,'未上傳附件')
+ if is_pdf(data):return base64.b64decode(data)
  with fitz.open() as out:
-  if d['type']=='person':
-   groups=[[('id_front','身分證正面'),('id_back','身分證反面')],[('passbook','存摺封面'),('union_proof','職業工會證明')]]
-  else:
-   reg=photos.get('registration')
-   if reg and is_pdf(reg):
-    with fitz.open(stream=base64.b64decode(reg),filetype='pdf') as src:out.insert_pdf(src)
-    groups=[[('passbook','存摺封面')]]
-   else:groups=[[('registration','經濟部變更事項登記表')],[('passbook','存摺封面')]]
-  for group in groups:
-   items=[(k,label) for k,label in group if photos.get(k)]
-   if not items:continue
-   page=out.new_page(width=595,height=842)
-   page.insert_textbox(fitz.Rect(36,30,559,65),'建檔證明文件附件',fontname='china-t',fontsize=18,align=1)
-   page.insert_textbox(fitz.Rect(36,66,559,88),'僅供本次合作建檔及付款作業使用',fontname='china-t',fontsize=10,align=1)
-   for i,(k,label) in enumerate(items):
-    y=103+i*355
-    page.insert_text((40,y+16),label,fontname='china-t',fontsize=14)
-    rect=fitz.Rect(40,y+27,555,y+337 if len(items)==2 else 795)
-    page.insert_image(rect,stream=base64.b64decode(photos[k]),keep_proportion=True)
-  if not len(out):raise ValueError('尚未提供附件')
+  page=out.new_page(width=595,height=842)
+  image_at(page,data,(36,36,559,806))
   return out.tobytes(garbage=4,deflate=True)
+
+def personal_attachments(d):
+ with fitz.open() as out:
+  p=out.new_page(width=595,height=842)
+  p.insert_textbox(fitz.Rect(36,30,559,64),'身分證及存摺附件',fontname='china-t',fontsize=18,align=1)
+  for k,label,rect in [('id_front','身分證正面',(36,101,290,300)),('id_back','身分證反面',(305,101,559,300)),('passbook','存摺封面',(36,352,559,800))]:
+   x,y,_,_=rect
+   p.insert_text((x,y-12),label,fontname='china-t',fontsize=13)
+   image_at(p,d['photos'][k],rect)
+  return out.tobytes(garbage=4,deflate=True)
+
+def attachment_pdf(d):
+ if d['type']=='person':
+  parts=[personal_attachments(d)]
+  if d.get('photos',{}).get('union_proof'):parts.append(standalone_attachment(d,'union_proof'))
+  return merge_pdfs(*parts)
+ return merge_pdfs(standalone_attachment(d,'registration'),standalone_attachment(d,'passbook'))
+
+def rebuild_documents(d):
+ try:
+  for k in ('supplier','remittance'):d['pdfs'][k]=base64.b64encode(generate(d,d['signed_at'],k)).decode()
+  d['pdfs']['attachments']=base64.b64encode(attachment_pdf(d)).decode()
+  d['pdfs']['both']=base64.b64encode(merge_pdfs(*(base64.b64decode(d['pdfs'][k]) for k in ('supplier','remittance','attachments')))).decode()
+ except ValueError as e:raise HTTPException(422,str(e))
 
 def merge_pdfs(*parts):
  with fitz.open() as out:
@@ -250,24 +268,22 @@ async def submit(token:str,req:Request):
  if not isinstance(photos,dict):raise HTTPException(400,'附件格式錯誤')
  required=('passbook','registration') if d['type']=='company' else PHOTO_KEYS
  if any(not photos.get(k) for k in required):raise HTTPException(400,'請上傳所有必要證明文件')
- allowed=('passbook','registration','company_stamp','representative_stamp','invoice_stamp') if d['type']=='company' else PHOTO_KEYS+('union_proof',)
+ allowed=('passbook','registration') if d['type']=='company' else PHOTO_KEYS+('union_proof',)
  d['photos']={k:(normalize_registration(photos[k]) if k=='registration' else normalize_photo(photos[k])) for k in allowed if photos.get(k)}
  if d['type']=='person':
   d['signature']=normalize_photo(p.get('signature',''))
   with Image.open(io.BytesIO(base64.b64decode(d['signature']))) as im:
    if sum(im.convert('L').histogram()[:180])<30:raise HTTPException(400,'請親筆簽名')
  d['consent']=True;d['remit_consent']=True
- d['labor_consent']=d['type']=='person';d['stamp_consent']=d['type']=='company'
+ d['labor_consent']=d['type']=='person';d['stamp_consent']=False
+ d['signature_status']='signed' if d['type']=='person' else 'awaiting_company_seal'
+ d['revision']=0
  names=['supplier','remittance']+(['labor_person' if d['claim_type']=='salary' else 'labor_company'] if d['type']=='person' else [])
  d['template_sha256']={name:hashlib.sha256((ROOT/'templates'/f'{name}.pdf').read_bytes()).hexdigest() for name in names}
  if not r['case_data']:raise HTTPException(409,'請重新建立案件')
  d['case']=json.loads(r['case_data']);d['signed_at']=now()
  d['pdfs']={}
- try:
-  for k in ('supplier','remittance'):d['pdfs'][k]=base64.b64encode(generate(d,d['signed_at'],k)).decode()
-  d['pdfs']['attachments']=base64.b64encode(attachment_pdf(d)).decode()
-  d['pdfs']['both']=base64.b64encode(merge_pdfs(*(base64.b64decode(d['pdfs'][k]) for k in ('supplier','remittance','attachments')))).decode()
- except ValueError as e:raise HTTPException(422,str(e))
+ rebuild_documents(d)
  with db() as c:
   cur=c.execute('UPDATE invites SET payload=?,submitted=?,link_token=NULL WHERE link_hash=? AND submitted IS NULL AND expires>?',(json.dumps(d,ensure_ascii=False),now(),digest(token),now()))
   if cur.rowcount!=1:raise HTTPException(409,'連結已使用或過期')
@@ -300,9 +316,6 @@ def generate(d,t,kind='both'):
   if d.get('terms'):stamp(p,d['terms'],433,420,23,22)
   s('note',146,443,410,25)
   if d['type']=='person' and d.get('signature'):image_at(p,d['signature'],(48,518,205,578))
-  elif d['type']=='company':
-   for k,x in [('company_stamp',48),('representative_stamp',180),('invoice_stamp',312)]:
-    if d.get('photos',{}).get(k):image_at(p,d['photos'][k],(x,518,x+120,580))
   out.insert_pdf(src);src.close()
  if kind in ('remittance','both'):
   src=fitz.open(ROOT/'templates/remittance.pdf');p=src[0]
@@ -327,28 +340,30 @@ def generate(d,t,kind='both'):
    p.draw_rect(fitz.Rect(121.5,211,166,231),color=None,fill=(1,1,1),overlay=True)
    stamp(p,d['postal'],123,208,42,27,9)
   if d['type']=='person' and d.get('signature'):image_at(p,d['signature'],(235,565,375,670))
-  elif d['type']=='company':
-   for k,x in [('company_stamp',65),('representative_stamp',232),('invoice_stamp',398)]:
-    if d.get('photos',{}).get(k):image_at(p,d['photos'][k],(x,562,x+145,680))
   out.insert_pdf(src);src.close()
  result=out.tobytes(garbage=4,deflate=True);out.close();return result
 
 @app.get('/api/admin/pdf/{id}/{kind}')
 def export(id:str,kind:str,req:Request):
  auth(req)
- if kind not in ('supplier','remittance','attachments','both'):raise HTTPException(404)
+ if kind not in ('supplier','remittance','attachments','both','original_supplier','original_remittance'):raise HTTPException(404)
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404,'尚未填寫')
  try:
-  d=json.loads(r['payload']);b=base64.b64decode(d['pdfs'][kind]) if kind in d.get('pdfs',{}) else attachment_pdf(d) if kind=='attachments' else generate(d,r['submitted'],kind)
+  d=json.loads(r['payload'])
+  if kind.startswith('original_'):
+   data=d.get('original_pdfs',{}).get(kind.removeprefix('original_'))
+   if not data:raise HTTPException(404,'無原始簽署文件')
+   return download_response(base64.b64decode(data),document_name(d,'原始簽署-'+('供應商基本資料' if kind=='original_supplier' else '匯款同意書'),'pdf'),'application/pdf')
+  b=base64.b64decode(d['pdfs'][kind]) if kind in d.get('pdfs',{}) else attachment_pdf(d) if kind=='attachments' else generate(d,r['submitted'],kind)
  except ValueError as e:raise HTTPException(422,str(e))
- return Response(b,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="KOC-{kind}.pdf"'})
+ return download_response(b,document_name(d,{'supplier':'供應商基本資料','remittance':'匯款同意書','attachments':'建檔證明文件附件','both':'合併建檔資料'}[kind],'pdf'),'application/pdf')
 
 
 def case_values(payload):
  if not isinstance(payload,dict):raise HTTPException(400,'資料格式錯誤')
  reason=str(payload.get('reason','')).strip()
- if not reason or len(reason)>120 or '\n' in reason or '\r' in reason:raise HTTPException(400,'請款事由必填，最多120字')
+ if not reason or len(reason)>120 or '\n' in reason or '\r' in reason:raise HTTPException(400,'合作內容說明必填，最多120字')
  return {'reason':reason,'gross':positive_amount(payload.get('gross'))}
 
 def positive_amount(value):
@@ -436,7 +451,7 @@ def notices():
    p=doc[0]
    if name=='supplier':clip=fitz.Rect(30,595,565,685)
    elif name=='remittance':clip=fitz.Rect(57,410,554,516)
-   else:clip=fitz.Rect(25,312,570,570)
+   else:clip=fitz.Rect(25,410,570,530)
    result[name]=p.get_text(clip=clip).strip()
  return result
 
@@ -486,37 +501,44 @@ def generate_labor(d,values):
  white((416,285,567,307));put(f"{values['net']:,}",419,285,145,23)
  # Never reuse the onboarding signature/date or precheck the labor consent.
  insert_payment_date(p,values['payment_date'])
- a=out.new_page(width=p.rect.width,height=p.rect.height)
- a.insert_textbox(fitz.Rect(40,35,555,66),'勞務報酬單｜身分證附件',fontname='china-t',fontsize=18,align=1)
- a.insert_textbox(fitz.Rect(40,70,555,95),'僅供本次勞務報酬、付款及財務建檔使用',fontname='china-t',fontsize=10,align=1)
- for k,label,y,h in [('id_front','身分證正面',110,315),('id_back','身分證反面',450,315)]:
-  a.insert_text((45,y+12),label,fontname='china-t',fontsize=13)
-  r=fitz.Rect(45,y+20,550,y+h);a.draw_rect(r,color=(.75,.75,.75),width=.6)
-  image_at(a,d['photos'][k],r+(8,8,-8,-8))
+ # Both ID images belong immediately below the original attachment heading.
+ image_at(p,d['photos']['id_front'],(45,678,293,815))
+ image_at(p,d['photos']['id_back'],(302,678,550,815))
  b=out.tobytes(garbage=4,deflate=True);out.close();return b
+
+def document_name(d,prefix,ext):
+ # Windows-safe names, no paths, control characters, or header injection.
+ name=re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]','_',d['name']).strip(' .')[:80].rstrip(' .') or '合作對象'
+ return f'{prefix}-{name}.{ext}'
+
+def download_response(content,name,media):
+ return Response(content,media_type=media,headers={'Content-Disposition':"attachment; filename=\"download."+name.rsplit('.',1)[-1]+"\"; filename*=UTF-8''"+quote(name,safe='')})
+
+def labor_title(d):
+ return '9A 執行業務所得' if d['claim_type']=='9a' else '個人勞務報酬單'
 
 @app.get('/api/admin/labor/{id}')
 def export_labor(id:str,req:Request):
- auth(req)
- with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
- if not r:raise HTTPException(404,'尚未填寫')
- d=json.loads(r['payload'])
+ auth(req);d=json.loads(get_submitted(id)['payload'])
  if d['type']=='company':raise HTTPException(404,'公司發票請款不產生勞報單')
- if 'labor' not in d.get('pdfs',{}):raise HTTPException(409,'請先確認並儲存合作費用與支付日期')
- return Response(base64.b64decode(d['pdfs']['labor']),media_type='application/pdf',headers={'Content-Disposition':'attachment; filename="KOC-labor.pdf"'})
+ if not labor_ready(d):raise HTTPException(409,'請依目前年度規則重新試算並儲存請款資料')
+ return download_response(base64.b64decode(d['pdfs']['labor']),document_name(d,labor_title(d),'pdf'),'application/pdf')
 
 @app.get('/api/admin/package/{id}')
 def export_package(id:str,req:Request):
- auth(req)
- with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
- if not r:raise HTTPException(404,'尚未填寫')
- d=json.loads(r['payload']);buf=io.BytesIO()
+ auth(req);d=json.loads(get_submitted(id)['payload']);buf=io.BytesIO()
+ if d['type']=='person' and d.get('payment_record') and not labor_ready(d):raise HTTPException(409,'請重新確認請款資料後下載完整ZIP')
  with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
-  for k,n in [('supplier','供應商基本資料'),('remittance','匯款同意書'),('attachments','證明文件附件'),('labor','未簽署勞務報酬單')]:
-   if k in d.get('pdfs',{}):z.writestr(n+'.pdf',base64.b64decode(d['pdfs'][k]))
-  for k,v in d.get('photos',{}).items():
-   if k in EXTRA_KEYS and k not in ('company_stamp','representative_stamp','invoice_stamp'):z.writestr(k+('.pdf' if is_pdf(v) else '.jpg'),base64.b64decode(v))
- return Response(buf.getvalue(),media_type='application/zip',headers={'Content-Disposition':'attachment; filename="KOC-documents.zip"'})
+  for k,n in [('supplier','供應商基本資料'),('remittance','匯款同意書')]:
+   z.writestr(document_name(d,n,'pdf'),base64.b64decode(d['pdfs'][k]))
+  if d['type']=='person':
+   z.writestr(document_name(d,'身份證及存摺封面','pdf'),personal_attachments(d))
+   if d.get('photos',{}).get('union_proof'):z.writestr(document_name(d,'職業工會證明','pdf'),standalone_attachment(d,'union_proof'))
+   if labor_ready(d):z.writestr(document_name(d,labor_title(d),'pdf'),base64.b64decode(d['pdfs']['labor']))
+  else:
+   for k,n in [('registration','營業登記資料'),('passbook','存摺封面')]:
+    z.writestr(document_name(d,n,'pdf'),standalone_attachment(d,k))
+ return download_response(buf.getvalue(),document_name(d,'全部文件','zip'),'application/zip')
 
 @app.get('/api/admin/attachment/{id}/{kind}')
 def download_attachment(id:str,kind:str,req:Request):
@@ -524,7 +546,7 @@ def download_attachment(id:str,kind:str,req:Request):
  if kind not in PHOTO_KEYS+('registration','union_proof'):raise HTTPException(404)
  with db() as c:r=c.execute('SELECT * FROM invites WHERE token=? AND submitted IS NOT NULL',(id,)).fetchone()
  if not r:raise HTTPException(404)
- photo=json.loads(r['payload']).get('photos',{}).get(kind)
+ d=json.loads(r['payload']);photo=d.get('photos',{}).get(kind)
  if not photo:raise HTTPException(404,'未上傳')
  pdf=is_pdf(photo)
- return Response(base64.b64decode(photo),media_type='application/pdf' if pdf else 'image/jpeg',headers={'Content-Disposition':f'attachment; filename="{kind}.{"pdf" if pdf else "jpg"}"'})
+ return download_response(base64.b64decode(photo),document_name(d,{'registration':'營業登記資料','id_front':'身份證正','id_back':'身份證反','passbook':'存摺封面','union_proof':'職業工會證明'}[kind],'pdf' if pdf else 'jpg'),'application/pdf' if pdf else 'image/jpeg')
