@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 import fitz
 with tempfile.TemporaryDirectory() as td:
  output=Path(os.getenv('KOC_TEST_OUTPUT',td));output.mkdir(parents=True,exist_ok=True)
+ os.environ['LINE_ADMIN_ACCESS_DB']=str(Path(td)/'test-access.sqlite3')
  os.environ.update(LINE_CHANNEL_ID='1234567890',LINE_CHANNEL_SECRET='fictional-test-secret',LINE_ADMIN_USER_IDS='U'+'1'*32,PUBLIC_BASE_URL='https://testserver')
  import app
  import line_auth,time
@@ -16,7 +17,7 @@ with tempfile.TemporaryDirectory() as td:
  photo=image('FICTIONAL TEST ONLY - NOT A REAL ID OR BANK DOCUMENT');sig=image('TEST SIGNATURE')
  for claim in ['salary','9a','invoice']:
   t='company' if claim=='invoice' else 'person'
-  a=c.post('/api/admin/create',cookies=auth,headers=headers,json={'label':'TEST '+t,'reason':'KOC 影片合作測試','gross':40000,'person_tax':0,'person_nhi':844,'company_tax':4000,'company_nhi':844});assert a.status_code==200,a.text
+  a=c.post('/api/admin/create',cookies=auth,headers=headers,json={'label':'TEST '+t,'reason':'KOC 影片合作測試','gross':40000});assert a.status_code==200,a.text
   created=a.json();path=created['path'];token=path.split('/')[-1];id=created['id'];assert 172795<=created['expires']-app.now()<=172800
   row=next(r for r in c.get('/api/admin/list',cookies=auth).json() if r['id']==id);assert row['path']==path and row['status']=='pending'
   assert c.get('/api/admin/list').status_code==401
@@ -33,17 +34,26 @@ with tempfile.TemporaryDirectory() as td:
   d['claim_type']=claim;d['stamp_consent']=True
   if t=='company':
    d.pop('signature')
+   for k in ('performer_name','performer_id','performer_phone','performer_email','performer_address','labor_consent','sign_consent'):d.pop(k,None)
    for k in ('id_front','id_back'):d['photos'].pop(k)
    with fitz.open() as reg:
     reg.new_page().insert_text((50,50),'FICTIONAL REGISTRATION')
     d['photos']['registration']=base64.b64encode(reg.tobytes()).decode()
   assert c.post('/api'+path,headers=headers,json=dict(d,mobile='',landline='')).status_code==400
+  assert c.post('/api'+path,headers=headers,json=dict(d,consent=False)).status_code==400
+  if t=='person':assert c.post('/api'+path,headers=headers,json=dict(d,claim_type='invoice')).status_code==400
+  else:assert c.post('/api'+path,headers=headers,json=dict(d,stamp_consent=False)).status_code==400
   for postal in ('','1234','ABCDEF'):
    invalid=dict(d,postal=postal);assert c.post('/api'+path,headers=headers,json=invalid).status_code==400
   invalid=dict(d);invalid['photos']={};assert c.post('/api'+path,headers=headers,json=invalid).status_code==400
   a=c.post('/api'+path,headers=headers,json=d);assert a.status_code==200,a.text
   assert c.post('/api'+path,headers=headers,json=d).status_code==410
   row=next(r for r in c.get('/api/admin/list',cookies=auth).json() if r['id']==id);id=row['id'];assert 'photos' not in row['data'] and 'signature' not in row['data'] and 'pdfs' not in row['data']
+  assert row['data']['claim_type']==claim
+  if t=='company':
+   assert not {'id_front','id_back','union_proof'}.intersection(row['data']['attachments'])
+   reg=c.get('/api/admin/attachment/'+id+'/registration',cookies=auth);assert reg.status_code==200 and reg.content.startswith(b'%PDF-')
+   for k in ('company_stamp','representative_stamp','invoice_stamp'):assert c.get('/api/admin/attachment/'+id+'/'+k,cookies=auth).status_code==404
   assert row['data']['postal']=='247001' and row['path'] is None and row['status']=='submitted'
   assert c.post('/api/admin/'+id+'/renew',cookies=auth,headers=headers).status_code==409
   remittance=c.get('/api/admin/pdf/'+id+'/remittance',cookies=auth);assert remittance.status_code==200
@@ -57,21 +67,39 @@ with tempfile.TemporaryDirectory() as td:
   if t=='person':
    assert v['tax']==(4000 if claim=='9a' else 0) and v['nhi']==844
    exempt=c.post(endpoint+'-preview',cookies=auth,headers=headers,json=dict(pay,union_verified=True));assert exempt.json()['nhi']==0
+   assert c.post(endpoint,cookies=auth,headers=headers,json=dict(pay,finance_confirmed=False)).status_code==400
+   def quote(gross,year=2027):
+    res=c.post(endpoint+'-preview',cookies=auth,headers=headers,json=dict(pay,gross=gross,payment_date=f'{year}-01-15'));assert res.status_code==200,res.text;return res.json()
+   if claim=='salary':
+    assert quote(90500)['tax']==0 and quote(90501)['tax']==4525
+    assert quote(30899)['nhi']==0 and quote(30900)['nhi']==652
+    assert quote(29499,2026)['nhi']==0 and quote(29500,2026)['nhi']==622
+   else:
+    assert quote(19999)['nhi']==0 and quote(20000)['nhi']==422 and quote(20000)['tax']==0
+    assert quote(30000)['tax']==3000
   else:assert v['tax'] is None and v['nhi'] is None
   saved=c.post(endpoint,cookies=auth,headers=headers,json=pay);assert saved.status_code==200,saved.text
   for kind in ('supplier','remittance','attachments','both'):
    res=c.get('/api/admin/pdf/'+id+'/'+kind,cookies=auth);assert res.status_code==200,res.text
    with fitz.open(stream=res.content,filetype='pdf') as pdf:
     assert len(pdf)>=1
-    if kind=='attachments':assert len(pdf)==(2 if t=='company' else 3)
-    if kind=='both':assert len(pdf)==(4 if t=='company' else 5)
+    if kind=='attachments':assert len(pdf)==2
+    if kind=='both':assert len(pdf)==4
     for j,page in enumerate(pdf):page.get_pixmap(matrix=fitz.Matrix(1.3,1.3)).save(str(output/(claim+'_'+kind+'_'+str(j)+'.png')))
   if t=='person':
    labor=c.get('/api/admin/labor/'+id,cookies=auth);assert labor.status_code==200,labor.text
    with fitz.open(stream=labor.content,filetype='pdf') as doc:
     assert len(doc)==2 and len(doc[1].get_images())>=2
     assert ('10％' if claim=='9a' else '5％') in doc[0].get_text()
-    assert '2027' in doc[0].get_text()
+    page=doc[0]
+    with fitz.open(app.ROOT/'templates'/('labor_company.pdf' if claim=='9a' else 'labor_person.pdf')) as master:
+     original=master[0]
+     assert len(page.get_images())==len(original.get_images()),'Unexpected image/signature on first labor page'
+     for label,rect in [('consent',fitz.Rect(65,500,85,530)),('signature/date',fitz.Rect(415,565,567,635))]:
+      assert page.get_pixmap(matrix=fitz.Matrix(2,2),clip=rect,alpha=False).samples==original.get_pixmap(matrix=fitz.Matrix(2,2),clip=rect,alpha=False).samples, 'Unsigned field changed: '+label
+     bands=[fitz.Rect(0,max(0,h.y0-10),page.rect.width,min(page.rect.height,h.y1+10)) for h in original.search_for('支領方式')]
+     assert any('2027' in page.get_text(clip=band) and '15' in page.get_text(clip=band) for band in bands),'Payment date missing from designated payment line'
+    print('PASS:',claim,'unsigned consent, signature/date unchanged; payment date on designated line')
     for j,page in enumerate(doc):page.get_pixmap(matrix=fitz.Matrix(1.3,1.3)).save(str(output/(claim+'_labor_'+str(j)+'.png')))
   else:assert c.get('/api/admin/labor/'+id,cookies=auth).status_code==404
   package=c.get('/api/admin/package/'+id,cookies=auth);assert package.status_code==200
